@@ -29,6 +29,17 @@ class UsersSerializer(serializers.ModelSerializer):
                   "nim_nip", "no_hp", "foto", "created_at"]
         extra_kwargs = {"password": {"write_only": True, "min_length": 8}}
 
+    def validate_role(self, value):
+        u = self.instance
+        if u and value != u.role and (
+            u.kelas_diampu.exists() or u.keanggotaan_kelas.exists()
+            or u.nilai_diberikan.exists() or u.nilai_diterima.exists()
+        ):
+            raise serializers.ValidationError(
+                "Role tidak bisa diubah karena pengguna masih terhubung ke kelas atau nilai."
+            )
+        return value
+
     def create(self, validated_data):
         validated_data["password"] = make_password(validated_data["password"])
         return super().create(validated_data)
@@ -89,6 +100,7 @@ class MataKuliahSerializer(serializers.ModelSerializer):
     class Meta:
         model = MataKuliah
         fields = ["id_mk", "kode_mk", "nama_mk", "sks"]
+        extra_kwargs = {"sks": {"min_value": 1}}
 
 
 class KelasSerializer(serializers.ModelSerializer):
@@ -194,11 +206,9 @@ class PengumpulanTugasSerializer(serializers.ModelSerializer):
     def validate(self, attrs):
         user = _user(self)
         tugas = attrs.get("id_tugas") or (self.instance and self.instance.id_tugas)
+        if not tugas.id_kelas.anggota.filter(id_mahasiswa=user).exists():
+            raise serializers.ValidationError("Kamu bukan anggota kelas tugas ini.")
         if self.instance is None:
-            if not tugas.id_kelas.anggota.filter(id_mahasiswa=user).exists():
-                raise serializers.ValidationError(
-                    "Kamu belum bergabung ke kelas tugas ini."
-                )
             if PengumpulanTugas.objects.filter(id_tugas=tugas, id_mahasiswa=user).exists():
                 raise serializers.ValidationError(
                     "Tugas ini sudah dikumpulkan. Gunakan PATCH untuk mengirim ulang."
@@ -249,6 +259,7 @@ class KuisSerializer(serializers.ModelSerializer):
         model = Kuis
         fields = ["id_kuis", "id_kelas", "judul", "deskripsi", "waktu_mulai",
                   "waktu_selesai", "durasi_menit", "jumlah_soal", "sudah_dikerjakan"]
+        extra_kwargs = {"durasi_menit": {"min_value": 1, "max_value": 1440}}
 
     def get_jumlah_soal(self, obj):
         return obj.soal.count()
@@ -274,6 +285,7 @@ class UjianSerializer(serializers.ModelSerializer):
         model = Ujian
         fields = ["id_ujian", "id_kelas", "judul", "jenis", "waktu_mulai",
                   "waktu_selesai", "durasi_menit", "jumlah_soal", "sudah_dikerjakan"]
+        extra_kwargs = {"durasi_menit": {"min_value": 1, "max_value": 1440}}
 
     get_jumlah_soal = KuisSerializer.get_jumlah_soal
     get_sudah_dikerjakan = KuisSerializer.get_sudah_dikerjakan

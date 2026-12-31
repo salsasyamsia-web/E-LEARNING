@@ -53,10 +53,10 @@ Tab **Web** > Add a new web app > **Manual configuration** > **Python 3.13**.
 - Aktifkan **Force HTTPS**, lalu klik **Reload**.
 
 ## 6. Tes
-- Buka `https://USERNAME.pythonanywhere.com/` : muncul daftar endpoint.
-- Login (Postman): `POST https://USERNAME.pythonanywhere.com/token/`
+- Buka `https://USERNAME.pythonanywhere.com/api/` : muncul daftar endpoint.
+- Login (Postman): `POST https://USERNAME.pythonanywhere.com/api/token/`
   body JSON `{"username": "mhs1", "password": "<SEED_PASSWORD>"}`
-- Pakai `access` sebagai header `Authorization: Bearer <access>` untuk `GET /kelas/`.
+- Pakai `access` sebagai header `Authorization: Bearer <access>` untuk `GET /api/kelas/`.
 
 Kalau error, cek **Error log** di tab Web.
 

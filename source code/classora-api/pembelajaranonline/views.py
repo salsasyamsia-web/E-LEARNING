@@ -1,6 +1,8 @@
 import os
+from datetime import timedelta
 from decimal import Decimal
 
+from django.core.exceptions import ValidationError as DjangoValidationError
 from django.db import transaction
 from django.db.models import Q
 from django.http import FileResponse
@@ -15,10 +17,10 @@ from rest_framework_simplejwt.exceptions import TokenError
 from rest_framework_simplejwt.settings import api_settings
 from rest_framework_simplejwt.tokens import RefreshToken
 
-from .authentication import buat_token
+from .authentication import blokir_access, buat_token, versi
 from .models import (
     AnggotaKelas, HasilKuis, HasilUjian, Kelas, Kuis, MataKuliah, Materi, Nilai,
-    Pengumuman, PengumpulanTugas, SoalKuis, SoalUjian, Tugas, Ujian, Users,
+    Pengumuman, PengumpulanTugas, SesiAsesmen, SoalKuis, SoalUjian, Tugas, Ujian, Users,
 )
 from .permissions import (
     AdminWriteElseRead, DosenWriteMahasiswaRead, IsAdmin, IsDosen, IsDosenOrAdmin,
@@ -44,17 +46,34 @@ class FilterQueryMixin:
         for f in self.filter_fields:
             nilai = self.request.query_params.get(f)
             if nilai not in (None, ""):
-                queryset = queryset.filter(**{f: nilai})
+                try:
+                    queryset = queryset.filter(**{f: nilai})
+                except (ValueError, DjangoValidationError):
+                    raise ValidationError({f: "Nilai filter tidak valid."})
         return queryset
 
 
 def kirim_file(fieldfile):
     if not fieldfile:
         raise NotFound("File tidak tersedia.")
+    try:
+        berkas = fieldfile.open("rb")
+    except FileNotFoundError:
+        raise NotFound("File tidak tersedia.")
     return FileResponse(
-        fieldfile.open("rb"), as_attachment=True,
+        berkas, as_attachment=True,
         filename=os.path.basename(fieldfile.name),
     )
+
+
+def ambil(request, nama):
+    """Ambil satu nilai teks dari body; selain itu ditolak dengan 400."""
+    if not isinstance(request.data, dict):
+        raise ValidationError("Body harus berupa objek.")
+    nilai = request.data.get(nama) or ""
+    if not isinstance(nilai, str):
+        raise ValidationError({nama: "Harus berupa teks."})
+    return nilai
 
 
 def cek_dosen_pengampu(user, kelas):
@@ -69,8 +88,8 @@ class LoginView(APIView):
     authentication_classes = []
 
     def post(self, request):
-        ident = (request.data.get("username") or "").strip()
-        password = request.data.get("password") or ""
+        ident = ambil(request, "username").strip()
+        password = ambil(request, "password")
         user = Users.objects.filter(Q(username=ident) | Q(email=ident)).first()
         if not user or not user.check_password(password):
             return Response({"detail": "Username atau password salah."},
@@ -87,12 +106,13 @@ class RefreshView(APIView):
 
     def post(self, request):
         try:
-            token = RefreshToken(request.data.get("refresh") or "")
+            token = RefreshToken(ambil(request, "refresh"))
         except TokenError:
             return Response({"detail": "Refresh token tidak valid."},
                             status=status.HTTP_401_UNAUTHORIZED)
-        if not Users.objects.filter(pk=token.get(api_settings.USER_ID_CLAIM)).exists():
-            return Response({"detail": "Pengguna tidak ditemukan."},
+        user = Users.objects.filter(pk=token.get(api_settings.USER_ID_CLAIM)).first()
+        if not user or token.get("ver") != versi(user):
+            return Response({"detail": "Sesi tidak berlaku, silakan login lagi."},
                             status=status.HTTP_401_UNAUTHORIZED)
         return Response({"access": str(token.access_token)})
 
@@ -102,11 +122,16 @@ class LogoutView(APIView):
     permission_classes = [IsLoggedIn]
 
     def post(self, request):
+        refresh = ambil(request, "refresh")
+        if not refresh:
+            raise ValidationError({"refresh": "Wajib diisi."})
         try:
-            token = RefreshToken(request.data.get("refresh"))
+            token = RefreshToken(refresh)
             if token.get(api_settings.USER_ID_CLAIM) != request.user.id_user:
                 raise TokenError("Token bukan milik pengguna ini.")
             token.blacklist()
+            if request.auth is not None:
+                blokir_access(request.auth)
         except TokenError as e:
             raise ValidationError({"refresh": str(e)})
         return Response({"detail": "Berhasil logout."})
@@ -134,8 +159,12 @@ class ProfilView(APIView):
         ser = ProfilSerializer(request.user, data=request.data, partial=True,
                                context={"request": request})
         ser.is_valid(raise_exception=True)
+        ganti = "password" in ser.validated_data
         ser.save()
-        return Response(ser.data)
+        data = dict(ser.data)
+        if ganti:   # token lama mati, kirim token baru untuk perangkat ini
+            data.update(buat_token(request.user))
+        return Response(data)
 
     put = patch
 
@@ -325,6 +354,14 @@ class PengumpulanTugasViewSet(FilterQueryMixin, viewsets.ModelViewSet):
 
 
 # --------------------------------------------------------- kuis dan ujian
+TOLERANSI = timedelta(seconds=30)   # jeda jaringan saat mengirim jawaban
+
+
+def batas_waktu(obj, sesi):
+    """Waktu mulai mengerjakan + durasi, tidak melewati waktu_selesai."""
+    return min(sesi.waktu_mulai + timedelta(minutes=obj.durasi_menit), obj.waktu_selesai)
+
+
 class AsesmenViewSet(KelasScopedViewSet):
     """Logika bersama Kuis dan Ujian."""
     soal_model = None
@@ -347,6 +384,18 @@ class AsesmenViewSet(KelasScopedViewSet):
                 **{self.fk_name: obj, "id_mahasiswa": request.user}
             ).exists():
                 raise PermissionDenied("Kamu sudah mengerjakan ini.")
+            if now > obj.waktu_selesai:
+                raise PermissionDenied("Sudah ditutup.")
+            if not obj.soal.exists():
+                SesiAsesmen.objects.filter(
+                    id_mahasiswa=request.user, jenis=self.jenis, id_asesmen=obj.pk
+                ).delete()
+                raise ValidationError("Belum ada soal.")
+            sesi, _ = SesiAsesmen.objects.get_or_create(
+                id_mahasiswa=request.user, jenis=self.jenis, id_asesmen=obj.pk
+            )
+            if now > batas_waktu(obj, sesi):
+                raise PermissionDenied("Waktu pengerjaan sudah habis.")
             ser = self.soal_mhs_serializer
         else:
             ser = self.soal_serializer
@@ -357,13 +406,20 @@ class AsesmenViewSet(KelasScopedViewSet):
         """Body: {"jawaban": {"<id_soal>": "A", ...}} -> skor dihitung otomatis."""
         obj = self.get_object()
         now = timezone.now()
-        if not (obj.waktu_mulai <= now <= obj.waktu_selesai):
+        if not (obj.waktu_mulai <= now <= obj.waktu_selesai + TOLERANSI):
             raise ValidationError("Di luar jadwal pengerjaan.")
         if self.hasil_model.objects.filter(
             **{self.fk_name: obj, "id_mahasiswa": request.user}
         ).exists():
             raise ValidationError("Kamu sudah mengerjakan ini.")
-        jawaban = request.data.get("jawaban")
+        sesi = SesiAsesmen.objects.filter(
+            id_mahasiswa=request.user, jenis=self.jenis, id_asesmen=obj.pk
+        ).first()
+        if not sesi:
+            raise ValidationError("Buka soal terlebih dahulu.")
+        if now > batas_waktu(obj, sesi) + TOLERANSI:
+            raise ValidationError("Waktu pengerjaan sudah habis.")
+        jawaban = request.data.get("jawaban") if isinstance(request.data, dict) else None
         if not isinstance(jawaban, dict):
             raise ValidationError({"jawaban": "Harus berupa objek {id_soal: 'A'|'B'|'C'|'D'}."})
         daftar = list(obj.soal.all())

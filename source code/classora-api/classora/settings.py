@@ -33,6 +33,7 @@ ALLOWED_HOSTS = os.environ.get("DJANGO_ALLOWED_HOSTS", "localhost,127.0.0.1").sp
 REST_FRAMEWORK = {
     "DEFAULT_PAGINATION_CLASS": "rest_framework.pagination.PageNumberPagination",
     "PAGE_SIZE": 10,
+    "EXCEPTION_HANDLER": "pembelajaranonline.errors.tangani_error",
     # Login memakai model Users (tabel `users` di ERD), bukan auth.User bawaan Django
     "DEFAULT_AUTHENTICATION_CLASSES": (
         "pembelajaranonline.authentication.UsersJWTAuthentication",

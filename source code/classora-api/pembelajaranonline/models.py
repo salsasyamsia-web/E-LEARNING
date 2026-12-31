@@ -377,3 +377,23 @@ class Nilai(models.Model):
     class Meta:
         db_table = "nilai"
         verbose_name_plural = "nilai"
+
+
+class SesiAsesmen(models.Model):
+    """Waktu mahasiswa pertama kali membuka soal kuis/ujian (untuk batas durasi)."""
+    id_sesi = models.AutoField(primary_key=True)
+    id_mahasiswa = models.ForeignKey(
+        Users, on_delete=models.CASCADE, related_name="sesi_asesmen",
+        db_column="id_mahasiswa",
+    )
+    jenis = models.CharField(max_length=10)
+    id_asesmen = models.IntegerField()
+    waktu_mulai = models.DateTimeField(default=timezone.now)
+
+    class Meta:
+        db_table = "sesi_asesmen"
+        constraints = [
+            models.UniqueConstraint(
+                fields=["id_mahasiswa", "jenis", "id_asesmen"], name="uniq_sesi_asesmen"
+            )
+        ]
